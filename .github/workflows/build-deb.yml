@@ -51,8 +51,6 @@ jobs:
           $TX sh -c 'ls $HOME/work'
 
       - name: Instalar dependencias
-        env:
-          DEPS_PKG: ${{ inputs.deps_pkg }}
         run: |
           $TX bash -ec '
             set -e
@@ -62,7 +60,7 @@ jobs:
             apt-get -y install x11-repo && apt-get update
             apt-get -y install clang ninja pkg-config python git make curl
             pip install meson || pip install --break-system-packages meson
-            for p in $DEPS_PKG; do
+            for p in $1; do
               if apt-cache show "$p" >/dev/null 2>&1; then
                 apt-get -y install "$p"
               else
@@ -70,7 +68,7 @@ jobs:
                 exit 1
               fi
             done
-          '
+          ' _ "${{ inputs.deps_pkg }}"
 
       - name: Compilar e empacotar
         env:
