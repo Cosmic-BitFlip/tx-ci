@@ -1,0 +1,115 @@
+name: build-deb
+
+on:
+  workflow_call:
+    inputs:
+      nome:
+        description: nome do pacote
+        required: true
+        type: string
+      versao:
+        description: versao do pacote
+        required: true
+        type: string
+      deps_pkg:
+        description: pacotes Termux a instalar antes do build (lista separada por espacos)
+        required: false
+        type: string
+        default: ''
+      build_script:
+        description: caminho do script de build no repo chamador
+        required: true
+        type: string
+      patches_dir:
+        description: diretorio de patches no repo chamador
+        required: false
+        type: string
+        default: ''
+    outputs:
+      deb:
+        description: nome do arquivo .deb gerado
+        value: ${{ jobs.build.outputs.deb }}
+
+env:
+  TX: docker exec -u 1000:1000 tmx
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    outputs:
+      deb: ${{ steps.collect.outputs.deb }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Subir Termux
+        run: |
+          docker run -d --name tmx termux/termux-docker:aarch64 sleep infinity
+          sleep 5
+          $TX sh -c 'mkdir -p $HOME/work'
+          tar c . | docker exec -i -u 1000:1000 tmx sh -c 'cd $HOME/work && tar x'
+          $TX sh -c 'ls $HOME/work'
+
+      - name: Instalar dependencias
+        env:
+          DEPS_PKG: ${{ inputs.deps_pkg }}
+        run: |
+          $TX bash -ec '
+            set -e
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+            apt-get -y -o Dpkg::Options::=--force-confnew upgrade
+            apt-get -y install x11-repo && apt-get update
+            apt-get -y install clang ninja pkg-config python git make curl
+            pip install meson || pip install --break-system-packages meson
+            for p in $DEPS_PKG; do
+              if apt-cache show "$p" >/dev/null 2>&1; then
+                apt-get -y install "$p"
+              else
+                echo "FALTA no repo do Termux: $p"
+                exit 1
+              fi
+            done
+          '
+
+      - name: Compilar e empacotar
+        env:
+          NOME: ${{ inputs.nome }}
+          VERSAO: ${{ inputs.versao }}
+          DEPS_PKG: ${{ inputs.deps_pkg }}
+          BUILD_SCRIPT: ${{ inputs.build_script }}
+          PATCHES_DIR_INPUT: ${{ inputs.patches_dir }}
+          CALLER_REF: ${{ github.event.inputs.ref }}
+        run: |
+          $TX bash -ec '
+            cd $HOME/work
+            export NOME="$1" VERSAO="$2" DEPS_PKG="$3" BUILD_SCRIPT="$4"
+            export CALLER_REF="$6"
+            export PFX=/data/data/com.termux/files/usr
+            export WORK=$HOME/work
+            if [ -n "$5" ]; then export PATCHES_DIR="$HOME/work/$5"; else export PATCHES_DIR=""; fi
+            [ -f "$BUILD_SCRIPT" ] || { echo "FALTA build_script: $BUILD_SCRIPT"; exit 1; }
+            bash "$BUILD_SCRIPT" 2>&1 | tee build.log
+            exit ${PIPESTATUS[0]}
+          ' _ "$NOME" "$VERSAO" "$DEPS_PKG" "$BUILD_SCRIPT" "$PATCHES_DIR_INPUT" "$CALLER_REF"
+
+      - name: Coletar
+        id: collect
+        if: always()
+        run: |
+          H=$($TX sh -c 'echo $HOME')
+          mkdir -p out
+          docker cp tmx:$H/work/build.log out/ || true
+          docker cp tmx:$H/work/src/build/meson-logs/meson-log.txt out/ || true
+          for f in $($TX sh -c 'ls $HOME/work/*.deb' 2>/dev/null); do
+            docker cp tmx:$f out/
+          done
+          DEB=$(ls out/*.deb 2>/dev/null | head -1 | xargs -r basename)
+          echo "deb=$DEB" >> "$GITHUB_OUTPUT"
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ inputs.nome }}-deb
+          path: out/
